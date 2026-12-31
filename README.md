@@ -18,11 +18,11 @@ bash <(curl -fsSL "https://raw.githubusercontent.com/warptr/docker/main/update_m
 
 ## GitHub 下载代理
 
-首次获取脚本也可以使用首选代理。已下载的脚本可以直接在 NAS 上独立运行。
+首次获取脚本也可以使用首选代理。为避免代理缓存旧版 `main` 脚本，下面的命令固定到已验证的代理修复版本。后续可将提交号换成目标版本的完整 SHA。已下载的脚本可以在 NAS 上独立运行。
 
 ```bash
-bash <(curl -fsSL --compressed "https://gh.jjj.gv.uy/https://raw.githubusercontent.com/warptr/docker/main/mp-setup-choose.sh")
-bash <(curl -fsSL --compressed "https://gh.jjj.gv.uy/https://raw.githubusercontent.com/warptr/docker/main/update_mp_core.sh")
+bash <(curl -fsSL --compressed "https://gh.jjj.gv.uy/https://raw.githubusercontent.com/warptr/docker/7836387af012d704cf4886d9dab2efef9f69b9bd/mp-setup-choose.sh")
+bash <(curl -fsSL --compressed "https://gh.jjj.gv.uy/https://raw.githubusercontent.com/warptr/docker/7836387af012d704cf4886d9dab2efef9f69b9bd/update_mp_core.sh")
 ```
 
 三个脚本默认优先使用 `gh.jjj.gv.uy`。首选下载成功并通过校验时，脚本不会探测其他代理。下载失败或校验失败后，ZIP 和内核包会并行探测其他适用代理的文件头，优先尝试最快返回有效数据的地址。其余文件按列表顺序回退。jsDelivr 只用于仓库单文件，所有适用代理失败后再尝试 GitHub 直连。
