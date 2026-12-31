@@ -3,18 +3,33 @@
 一键安装命令
 
 ```bash
-bash <(curl -sSL "https://raw.githubusercontent.com/warptr/docker/main/mp-setup-choose.sh")
+bash <(curl -fsSL "https://raw.githubusercontent.com/warptr/docker/main/mp-setup-choose.sh")
 ```
 
 一键安装浏览器核心命令
 
 ```bash
-bash <(curl -sSL "https://raw.githubusercontent.com/warptr/docker/main/update_mp_core.sh")
+bash <(curl -fsSL "https://raw.githubusercontent.com/warptr/docker/main/update_mp_core.sh")
 
-bash <(curl -sSL "https://raw.githubusercontent.com/warptr/docker/main/update_mp_core.sh" | tr -d '\r')
+bash <(curl -fsSL "https://raw.githubusercontent.com/warptr/docker/main/update_mp_core.sh" | tr -d '\r')
 ```
 
 
+
+## GitHub 下载代理
+
+首次获取脚本也可以使用首选代理。已下载的脚本可以直接在 NAS 上独立运行。
+
+```bash
+bash <(curl -fsSL --compressed "https://gh.jjj.gv.uy/https://raw.githubusercontent.com/warptr/docker/main/mp-setup-choose.sh")
+bash <(curl -fsSL --compressed "https://gh.jjj.gv.uy/https://raw.githubusercontent.com/warptr/docker/main/update_mp_core.sh")
+```
+
+三个脚本默认优先使用 `gh.jjj.gv.uy`。首选下载成功并通过校验时，脚本不会探测其他代理。下载失败或校验失败后，ZIP 和内核包会并行探测其他适用代理的文件头，优先尝试最快返回有效数据的地址。其余文件按列表顺序回退。jsDelivr 只用于仓库单文件，所有适用代理失败后再尝试 GitHub 直连。
+
+- 分支引导器按同一提交号获取安装脚本和 ZIP，校验解压后的根目录，遇到代理缓存的旧分支包会切换地址。
+- 通过 `GITHUB_PROXIES` 可按空格或换行传入自定义列表。列表首项优先，子脚本继承同一列表。例如 `GITHUB_PROXIES='https://gh.jjj.gv.uy https://gh-proxy.com' bash ./mp-setup-choose.sh`。
+- 维护默认列表时修改 `.github/scripts/github-download.sh`，再运行 `python3 .github/scripts/sync_download_helpers.py` 同步三个独立脚本。
 
 各分支同步main命令
 
