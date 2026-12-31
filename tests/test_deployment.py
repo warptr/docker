@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -16,24 +17,42 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 ASSET = "mp-core-all-amd64.tar.gz"
 VERSION = "150.0.7871.114.6"
+COMMIT = "1" * 40
+OTHER_COMMIT = "2" * 40
+ARCHIVE_PATH = f"archive/{COMMIT}.zip"
+ARCHIVE_ROOT = f"docker-{COMMIT}/"
+
+
+def branch_response(*names):
+    return {"body": json.dumps([{"name": name, "commit": {"sha": COMMIT if i == 0 else OTHER_COMMIT}}
+                                for i, name in enumerate(names)])}
 
 NETWORK_MOCK = r'''#!/usr/bin/python3
-import json, os, pathlib, sys
+import json, os, pathlib, sys, time
 args = sys.argv[1:]
 url = args[-1]
 flag = '-o' if '-o' in args else '-O'
 output = pathlib.Path(args[args.index(flag) + 1])
+probe = str(output) == '-'
 with open(os.environ['NETWORK_LOG'], 'a') as log:
-    log.write(json.dumps({'url':url, 'args':args}) + '\n')
+    log.write(json.dumps({'url':url, 'args':args, 'probe':probe}) + '\n')
 routes = json.loads(pathlib.Path(os.environ['NETWORK_ROUTES']).read_text())
 for key, route in routes.items():
     if key in url:
+        if probe:
+            time.sleep(route.get('probe_delay', 0))
+            if 'file' in route:
+                with open(route['file'], 'rb') as source:
+                    sys.stdout.buffer.write(source.read(4))
+            else:
+                sys.stdout.write(route.get('body', '')[:4])
+            sys.exit(route.get('status', 0))
         if 'file' in route:
             output.write_bytes(pathlib.Path(route['file']).read_bytes())
         else:
             output.write_text(route.get('body', ''))
         sys.exit(route.get('status', 0))
-output.write_text('')
+if not probe: output.write_text('')
 sys.exit(22)
 '''
 
@@ -71,7 +90,7 @@ class DeploymentTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         # Restricted PATH also lets us exercise wget-only NAS installations.
-        for command in ["awk", "basename", "bash", "cat", "cp", "date", "grep", "gzip",
+        for command in ["awk", "basename", "bash", "cat", "cp", "date", "grep", "gzip", "head",
                         "mkdir", "mktemp", "mv", "rm", "rmdir", "sed", "sha256sum",
                         "sleep", "tar", "timeout", "tr", "uname", "unzip"]:
             source = shutil.which(command)
@@ -89,7 +108,7 @@ class DeploymentTests(unittest.TestCase):
         self.env.pop("BASH_ENV", None)
         self.env.pop("DOCKER_PATH", None)
         self.env.pop("MEDIA_PATH", None)
-        self.route_map = {"api.github.com": {"body": '[{"name":"main"}]'}}
+        self.route_map = {"api.github.com": branch_response("main")}
         self.make_core()
         self.make_install_archive()
 
@@ -122,21 +141,21 @@ class DeploymentTests(unittest.TestCase):
             z.writestr("new.txt", "new media")
         archive = self.root / "install.zip"
         with zipfile.ZipFile(archive, "w") as z:
-            z.writestr("docker-main/docker/moviepilot-v2/docker-compose.yml", "services: {}\n")
-            z.writestr("docker-main/docker/moviepilot-v2/config/user.db", "preset database")
-            z.writestr("docker-main/docker/moviepilot-v2/config/new.conf", "new config")
-            z.writestr("docker-main/docker/qbittorrent/config/qBittorrent.conf", "preset qb")
-            z.writestr("docker-main/update_mp_core.sh", updater or (REPO / "update_mp_core.sh").read_text())
-            z.writestr("docker-main/media.zip", media_zip.getvalue())
+            z.writestr(ARCHIVE_ROOT + "docker/moviepilot-v2/docker-compose.yml", "services: {}\n")
+            z.writestr(ARCHIVE_ROOT + "docker/moviepilot-v2/config/user.db", "preset database")
+            z.writestr(ARCHIVE_ROOT + "docker/moviepilot-v2/config/new.conf", "new config")
+            z.writestr(ARCHIVE_ROOT + "docker/qbittorrent/config/qBittorrent.conf", "preset qb")
+            z.writestr(ARCHIVE_ROOT + "update_mp_core.sh", updater or (REPO / "update_mp_core.sh").read_text())
+            z.writestr(ARCHIVE_ROOT + "media.zip", media_zip.getvalue())
             if env is not None:
-                z.writestr("docker-main/docker/moviepilot-v2/.env", env)
-        self.route_map["archive/refs/heads"] = {"file": str(archive)}
+                z.writestr(ARCHIVE_ROOT + "docker/moviepilot-v2/.env", env)
+        self.route_map[ARCHIVE_PATH] = {"file": str(archive)}
 
-    def run_script(self, script, stdin, **env):
+    def run_script(self, script, stdin, *, timeout=15, args=(), **env):
         self.routes.write_text(json.dumps(self.route_map))
-        return subprocess.run([str(self.bin / "bash"), str(REPO / script)],
+        return subprocess.run([str(self.bin / "bash"), str(REPO / script), *args],
                               input=stdin, text=True, capture_output=True,
-                              cwd=self.root, env=dict(self.env, **env), timeout=15)
+                              cwd=self.root, env=dict(self.env, **env), timeout=timeout)
 
     def run_update(self, **env):
         return self.run_script("update_mp_core.sh", str(self.base) + "\n", **env)
@@ -216,7 +235,134 @@ exec '{real_mv}' "$@"
         self.route_map = {"proxy.invalid": {"body": "broken", "status": 8}, **self.route_map}
         result = self.run_update(GITHUB_PROXY="https://proxy.invalid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("github.com/warptr/docker/releases", self.netlog.read_text())
+        requests = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+        self.assertEqual(requests[-1], f"https://github.com/warptr/docker/releases/download/v2-latest/{ASSET}")
+        self.assertTrue(all(url.startswith(("https://proxy.invalid/", "https://github.com/")) for url in requests))
+
+    def test_standalone_downloaders_match_shared_source(self):
+        helper = (REPO / ".github/scripts/github-download.sh").read_text().rstrip()
+        expected = f"# BEGIN SHARED GITHUB DOWNLOADER\n{helper}\n# END SHARED GITHUB DOWNLOADER"
+        for name in ("mp-setup-choose.sh", "mp-setup.sh", "update_mp_core.sh"):
+            with self.subTest(script=name):
+                self.assertIn(expected, (REPO / name).read_text())
+        branch_helper = (REPO / ".github/scripts/github-branches.sh").read_text().rstrip()
+        expected_branches = f"# BEGIN SHARED GITHUB BRANCHES\n{branch_helper}\n# END SHARED GITHUB BRANCHES"
+        for name in ("mp-setup-choose.sh", "mp-setup.sh"):
+            with self.subTest(script=name):
+                self.assertIn(expected_branches, (REPO / name).read_text())
+
+    def test_scripts_resist_proxy_rewriting_literal_github_urls(self):
+        for name in ("mp-setup-choose.sh", "mp-setup.sh", "update_mp_core.sh"):
+            with self.subTest(script=name):
+                script = (REPO / name).read_text()
+                rewritten = re.sub(r"https://(?:raw\.githubusercontent\.com|api\.github\.com|github\.com)",
+                                   r"https://gh.jjj.gv.uy/\g<0>", script)
+                self.assertEqual(rewritten, script)
+
+    def test_updater_removes_existing_proxy_before_selecting_a_source(self):
+        self.env.pop("GITHUB_PROXY")
+        original = (REPO / "update_mp_core.sh").read_text()
+        for prefix in ("https://gh.jjj.gv.uy/https://", "https://ghfast.top/gh.jjj.gv.uy/https://"):
+            with self.subTest(prefix=prefix):
+                script = original.replace('DOWNLOAD_URL="${GITHUB_HTTPS}github.com/', f'DOWNLOAD_URL="{prefix}github.com/')
+                self.assertNotEqual(script, original)
+                updater = self.root / "rewritten.sh"
+                updater.write_text(script)
+                self.netlog.unlink(missing_ok=True)
+                result = self.run_script(updater, f"{self.base}\n")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                urls = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+                base = f"https://gh.jjj.gv.uy/https://github.com/warptr/docker/releases/download/v2-latest/{ASSET}"
+                self.assertEqual(urls, [base + ".sha256", base])
+
+    def test_default_proxy_list_falls_back_for_entire_installation(self):
+        self.env.pop("GITHUB_PROXY")
+        self.route_map = {
+            "gh-proxy.com/": {"status": 22},
+            "fastly.jsdelivr.net/": {"body": "<html>proxy error</html>"},
+            "gh.acmsz.top/": {"body": "<html>proxy error</html>"},
+            "gh.jjj.gv.uy/https://raw.githubusercontent.com/": {"status": 22},
+            f"cdn.jsdelivr.net/gh/warptr/docker@{COMMIT}/mp-setup.sh": {
+                "file": str(REPO / "mp-setup.sh")},
+            **self.route_map,
+        }
+        result = self.run_script("mp-setup-choose.sh", f"1\n{self.base}\n{self.media}\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+        self.assertTrue(any(url.startswith("https://gh.jjj.gv.uy/https://api.github.com/repos/warptr/docker/branches?") for url in requests))
+        self.assertIn(f"https://fastly.jsdelivr.net/gh/warptr/docker@{COMMIT}/mp-setup.sh", requests)
+        self.assertIn(f"https://cdn.jsdelivr.net/gh/warptr/docker@{COMMIT}/mp-setup.sh", requests)
+        self.assertIn(f"https://gh.jjj.gv.uy/https://github.com/warptr/docker/{ARCHIVE_PATH}", requests)
+        self.assertIn(f"https://gh.jjj.gv.uy/https://github.com/warptr/docker/releases/download/v2-latest/{ASSET}", requests)
+        self.assertTrue(all(f"@{COMMIT}/mp-setup.sh" in url for url in requests if "jsdelivr.net" in url))
+
+    def test_default_preferred_proxy_is_used_without_testing_other_proxies(self):
+        self.env.pop("GITHUB_PROXY")
+        self.route_map["raw.githubusercontent.com"] = {"file": str(REPO / "mp-setup.sh")}
+        result = self.run_script("mp-setup-choose.sh", f"1\n{self.base}\n{self.media}\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [json.loads(line) for line in self.netlog.read_text().splitlines()]
+        self.assertEqual(len(requests), 5)
+        self.assertTrue(all(entry["url"].startswith("https://gh.jjj.gv.uy/") for entry in requests))
+        self.assertFalse(any(entry["probe"] for entry in requests))
+
+    def test_custom_proxy_list_is_shared_with_child_scripts(self):
+        self.env.pop("GITHUB_PROXY")
+        self.route_map = {
+            "unavailable.invalid/": {"status": 22},
+            "raw.githubusercontent.com": {"file": str(REPO / "mp-setup.sh")},
+            **self.route_map,
+        }
+        result = self.run_script("mp-setup-choose.sh", f"1\n{self.base}\n{self.media}\n",
+                                 GITHUB_PROXIES="https://unavailable.invalid https://working.invalid")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [entry["url"] for entry in map(json.loads, self.netlog.read_text().splitlines()) if not entry["probe"]]
+        self.assertTrue(all(url.startswith(("https://unavailable.invalid/", "https://working.invalid/")) for url in requests))
+        self.assertEqual(sum(url.startswith("https://working.invalid/") for url in requests), 5)
+
+    def test_large_download_probes_remaining_proxies_only_after_preferred_fails(self):
+        self.env.pop("GITHUB_PROXY")
+        core = self.route_map[ASSET]["file"]
+        archive = self.route_map[ARCHIVE_PATH]["file"]
+        self.route_map = {
+            "gh.jjj.gv.uy/": {"status": 28},
+            "slow.invalid/https://github.com/warptr/docker/archive/": {"file": archive, "probe_delay": .5},
+            "slow.invalid/https://github.com/warptr/docker/releases/download/v2-latest/" + ASSET + ".sha256": self.route_map[ASSET + ".sha256"],
+            "slow.invalid/https://github.com/warptr/docker/releases/download/v2-latest/" + ASSET: {"file": core, "probe_delay": .5},
+            "broken.invalid/": {"body": "<html>error</html>"},
+            **self.route_map,
+        }
+        result = self.run_install(GITHUB_PROXIES="https://gh.jjj.gv.uy https://slow.invalid https://broken.invalid https://fast.invalid")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [json.loads(line) for line in self.netlog.read_text().splitlines()]
+        for suffix in (f"/{COMMIT}.zip", "/" + ASSET):
+            matches = [entry for entry in requests if entry["url"].endswith(suffix)]
+            self.assertEqual(sum(entry["probe"] for entry in matches), 3)
+            self.assertFalse(matches[0]["probe"])
+            self.assertTrue(matches[0]["url"].startswith("https://gh.jjj.gv.uy/"))
+            self.assertEqual([entry["url"].split('/')[2] for entry in matches if not entry["probe"]], ["gh.jjj.gv.uy", "fast.invalid"])
+
+    def test_standalone_installer_tries_last_proxy_for_api_and_archive(self):
+        self.env.pop("GITHUB_PROXY")
+        self.route_map = {
+            "gh-proxy.com/": {"status": 22},
+            "gh.acmsz.top/": {"body": "[]"},
+            "gh.jjj.gv.uy/": {"status": 22},
+            **self.route_map,
+        }
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+        self.assertTrue(any(url.startswith("https://github.chenc.dev/https://api.github.com/repos/warptr/docker/branches?") for url in requests))
+        self.assertIn(f"https://github.chenc.dev/https://github.com/warptr/docker/{ARCHIVE_PATH}", requests)
+        self.assertFalse(any("jsdelivr.net" in url for url in requests))
+
+    def test_explicit_empty_proxy_bypasses_configured_list(self):
+        result = self.run_update(GITHUB_PROXY="", GITHUB_PROXIES="https://unused.invalid")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(all(url.startswith("https://github.com/") for url in requests))
 
     def test_wget_only_installation(self):
         (self.bin / "curl").unlink()
@@ -264,14 +410,14 @@ exec '{real_mv}' "$@"
         self.assertIn('--force-recreate', self.dockerlog.read_text())
 
     def test_selected_branch_env_supplies_defaults(self):
-        self.route_map["api.github.com"] = {"body": '[{"name":"dsm"}]'}
+        self.route_map["api.github.com"] = branch_response("dsm")
         self.make_install_archive(env=f'DOCKER_PATH={self.base}\nMEDIA_PATH="{self.media}"\nCUSTOM=branch-setting\n')
         result = self.run_script("mp-setup.sh", "1\n\n\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.base / "moviepilot-v2/core").is_dir())
         self.assertTrue((self.media / "new.txt").is_file())
         self.assertIn("CUSTOM=branch-setting", (self.base / "moviepilot-v2/.env").read_text())
-        self.assertIn("/dsm.zip", self.netlog.read_text())
+        self.assertIn(f"/{COMMIT}.zip", self.netlog.read_text())
 
     def test_manual_paths_override_branch_defaults(self):
         other = self.root / "unused branch default"
@@ -289,7 +435,7 @@ exec '{real_mv}' "$@"
         self.assertFalse(self.dockerlog.exists())
 
     def test_zspace_placeholders_are_rejected_before_creating_directories(self):
-        self.route_map["api.github.com"] = {"body": '[{"name":"zspace-arm"}]'}
+        self.route_map["api.github.com"] = branch_response("zspace-arm")
         placeholder = self.root / "sata11/158********/data"
         self.make_install_archive(env=f"DOCKER_PATH={placeholder}/docker\nMEDIA_PATH={placeholder}/media\n")
         result = self.run_script("mp-setup.sh", "1\n\n\n")
@@ -335,7 +481,7 @@ exec '{real_mv}' "$@"
         self.assertEqual(result.returncode, 25, result.stdout + result.stderr)
 
     def test_failed_nonempty_zip_is_not_extracted(self):
-        self.route_map["archive/refs/heads"] = {"body": "partial", "status": 8}
+        self.route_map[ARCHIVE_PATH] = {"body": "partial", "status": 8}
         result = self.run_install()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.base / "moviepilot-v2").exists())
@@ -351,9 +497,66 @@ exec '{real_mv}' "$@"
         self.assertNotEqual(result.returncode, 0)
 
     def test_chooser_runs_current_menu_without_second_read(self):
+        self.route_map["api.github.com"] = branch_response("dsm", "main")
         self.route_map["raw.githubusercontent.com"] = {"body": (REPO / "mp-setup.sh").read_text()}
-        result = self.run_script("mp-setup-choose.sh", f"01\n{self.base}\n{self.media}\n")
+        self.make_install_archive(env=f'DOCKER_PATH={self.base}\nMEDIA_PATH="{self.media}"\n')
+        result = self.run_script("mp-setup-choose.sh", "01\n\n\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("请选择你要部署的分支："), 1)
+        self.assertIn("-> 已选择分支: dsm", result.stdout)
+        requests = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+        self.assertEqual(sum("api.github.com" in url for url in requests), 1)
+        self.assertTrue(any(f"/{COMMIT}.zip" in url for url in requests))
+        self.assertTrue((self.base / "moviepilot-v2/core").is_dir())
+
+    def test_chooser_downloads_script_and_archive_by_selected_commit(self):
+        self.route_map["api.github.com"] = {"body": json.dumps([
+            {"name": "main", "commit": {"sha": OTHER_COMMIT}},
+            {"name": "zspace", "commit": {"sha": COMMIT}},
+        ])}
+        self.route_map[f"/{COMMIT}/mp-setup.sh"] = {"file": str(REPO / "mp-setup.sh")}
+        self.route_map["/zspace/mp-setup.sh"] = {"body": "#!/bin/bash\nexit 17\n"}
+        result = self.run_script("mp-setup-choose.sh", f"2\n{self.base}\n{self.media}\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+        self.assertIn(f"https://raw.githubusercontent.com/warptr/docker/{COMMIT}/mp-setup.sh", requests)
+        self.assertIn(f"https://github.com/warptr/docker/{ARCHIVE_PATH}", requests)
+        self.assertFalse(any("/archive/refs/heads/" in url for url in requests))
+
+    def test_pinned_archive_rejects_cached_branch_zip_and_falls_back(self):
+        self.env.pop("GITHUB_PROXY")
+        self.route_map["api.github.com"] = branch_response("zspace")
+        stale = self.root / "stale.zip"
+        with zipfile.ZipFile(stale, "w") as z:
+            z.writestr("docker-zspace/docker/moviepilot-v2/docker-compose.yml", "services: {}\n")
+            z.writestr("docker-zspace/update_mp_core.sh", "#!/bin/bash\nexit 19\n")
+        self.route_map = {f"gh.jjj.gv.uy/https://github.com/warptr/docker/{ARCHIVE_PATH}": {"file": str(stale)},
+                          **self.route_map}
+        result = self.run_install(GITHUB_PROXIES="https://gh.jjj.gv.uy https://working.invalid")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+        self.assertIn(f"https://working.invalid/https://github.com/warptr/docker/{ARCHIVE_PATH}", requests)
+        self.assertTrue((self.base / "moviepilot-v2/core").is_dir())
+
+    def test_preset_branch_can_use_explicit_commit_without_api(self):
+        result = self.run_script("mp-setup.sh", f"{self.base}\n{self.media}\n", args=("zspace", COMMIT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        requests = [json.loads(line)["url"] for line in self.netlog.read_text().splitlines()]
+        self.assertFalse(any("api.github.com" in url for url in requests))
+        self.assertIn(f"https://github.com/warptr/docker/{ARCHIVE_PATH}", requests)
+
+    def test_preset_branch_resolves_commit_without_second_menu(self):
+        self.route_map["api.github.com"] = branch_response("zspace")
+        result = self.run_script("mp-setup.sh", f"{self.base}\n{self.media}\n", args=("zspace",))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("请选择你要部署的分支", result.stdout)
+        self.assertIn(f"/{COMMIT}.zip", self.netlog.read_text())
+
+    def test_invalid_preset_branch_is_rejected_before_download(self):
+        result = self.run_script("mp-setup.sh", "", args=("../main",))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.netlog.exists())
+        self.assertFalse(self.base.exists())
 
 
 if __name__ == "__main__":
